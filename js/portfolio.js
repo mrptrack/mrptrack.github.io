@@ -55,11 +55,11 @@ export function valEur(h) {
 export function getPriceData(ticker) { return P[ticker] || null; }
 
 // ── Fetch interno a través del GAS proxy ────────────────────
-async function fetchJson(url, timeout = 12000) {
+async function fetchJson(url, timeout = 12000, options = {}) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeout);
   try {
-    const response = await fetch(url, { signal: controller.signal });
+    const response = await fetch(url, { ...options, signal: controller.signal });
     if (!response.ok) throw new Error('HTTP ' + response.status);
     return await response.json();
   } finally { clearTimeout(timer); }
@@ -111,29 +111,46 @@ async function fetchFundamentals(tickers) {
   } catch (_) { return {}; }
 }
 
-export async function fetchFx() {
-  // Fuentes ya usadas por la app. No esperar primero al v7 de Yahoo,
-  // que exige autorización y retrasa innecesariamente todas las cotizaciones.
-  try {
-    const d = await fetchJson('https://api.exchangerate-api.com/v4/latest/EUR', 6000);
-    if (!['USD','CAD','GBP','JPY'].every(c => Number.isFinite(d.rates?.[c]) && d.rates[c] > 0)) throw new Error('Incomplete FX rates');
-    for (const c of ['USD','CAD','GBP','JPY']) FX[c] = 1 / d.rates[c];
-    return true;
-  } catch (e) { /* fallback */ }
-  // Fuente alternativa si la primera no responde.
-  try {
-    const d = await fetchJson('https://open.er-api.com/v6/latest/EUR', 6000);
-    if (!['USD','CAD','GBP','JPY'].every(c => Number.isFinite(d.rates?.[c]) && d.rates[c] > 0)) throw new Error('Incomplete FX rates');
-    for (const c of ['USD','CAD','GBP','JPY']) FX[c] = 1 / d.rates[c];
-    return true;
-  } catch (e) { /* noop */ }
-  // Fallback estático (solo si todo lo anterior falla y no hay valor previo)
-  if (!FX.USD) { FX.USD = 0.92; FX.CAD = 0.68; FX.GBP = 1.17; }
-  return false; // Mostrar parcial y no grabar un histórico con FX estimado.
+// Rates are EUR per currency unit. The provider publishes daily; verify hourly.
+const FX_CURRENCIES = ['USD', 'CAD', 'GBP', 'JPY'];
+const FX_CHECK_INTERVAL = 60 * 60 * 1000;
+const FX_MAX_AGE = 3 * 24 * 60 * 60 * 1000;
+function verifiedFx(now = Date.now()) {
+  return FX_CURRENCIES.every(c => Number.isFinite(FX[c]) && FX[c] > 0)
+    && Number.isFinite(FX._checkedAt) && FX._checkedAt <= now
+    && now - FX._checkedAt < FX_CHECK_INTERVAL
+    && now < FX._expiresAt && Number.isFinite(FX._asOf)
+    && FX._asOf <= now + 5 * 60000 && now - FX._asOf <= FX_MAX_AGE;
+}
+export async function fetchFx(force = false) {
+  if (force !== true && verifiedFx()) return true;
+  for (const url of [
+    'https://api.exchangerate-api.com/v4/latest/EUR',
+    'https://open.er-api.com/v6/latest/EUR'
+  ]) {
+    try {
+      const d = await fetchJson(url, 6000, { cache: 'no-store' });
+      const now = Date.now();
+      const asOf = Number(d.time_last_update_unix || d.time_last_updated) * 1000
+        || Date.parse(d.date);
+      if ((d.base_code || d.base) !== 'EUR' || d.result === 'error'
+        || !FX_CURRENCIES.every(c => Number.isFinite(d.rates?.[c]) && d.rates[c] > 0)
+        || !Number.isFinite(asOf) || asOf > now + 5 * 60000 || now - asOf > FX_MAX_AGE
+        || (Number.isFinite(FX._asOf) && asOf < FX._asOf)) throw new Error('Invalid or outdated FX rates');
+      const next = Number(d.time_next_update_unix) * 1000 || asOf + 24 * 60 * 60 * 1000;
+      FX = { ...Object.fromEntries(FX_CURRENCIES.map(c => [c, 1 / d.rates[c]])),
+        _asOf: asOf, _checkedAt: now,
+        _expiresAt: Math.min(now + FX_CHECK_INTERVAL, next > now ? next : now + FX_CHECK_INTERVAL) };
+      try { localStorage.setItem('trackmrp_pf_fx', JSON.stringify(FX)); } catch (_) { /* storage full */ }
+      return true;
+    } catch (_) { /* Try the alternative; never label a cached response as new. */ }
+  }
+  // Keep the last known rates for display; no history snapshot on failure.
+  return false;
 }
 
 // ── Actualización completa de precios ───────────────────────
-export async function refreshPortfolio() {
+export async function refreshPortfolio(forceFx = false) {
   if (_refreshing) return;
   _refreshing = true;
   const dot = document.getElementById('dot'), tsE = document.getElementById('ts');
@@ -145,10 +162,9 @@ export async function refreshPortfolio() {
 
   const tickers = D.holdings.map(h => h.ticker);
   const [fxOk, res] = await Promise.all([
-    fetchFx(),
+    fetchFx(forceFx),
     Promise.allSettled(tickers.map(fetchStock))
   ]);
-  if (!FX.USD) { FX.USD = 0.86; FX.CAD = 0.63; FX.GBP = 1.17; }
 
   let allOk = true;
   res.forEach((r, i) => {
@@ -225,7 +241,7 @@ export async function refreshPortfolio() {
 }
 
 // ── Render completo del portfolio ───────────────────────────
-export function renderPortfolio() { rHero(); rStocks(); rDonut(); rBar(); }
+export function renderPortfolio() { rHero(); rStocks(); rDonut(); rBar(); document.dispatchEvent(new Event('portfolio-updated')); }
 
 // ── Skeleton loaders (mientras la API responde) ──────────────
 function rSkeletons() {
